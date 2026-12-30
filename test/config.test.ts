@@ -12,6 +12,7 @@ describe("parseConfig", () => {
       shadow: false,
       sessionApprovals: true,
       scriptInspection: false,
+      reviewBeforePrompt: false,
       notifyApprovals: false,
       notifyThreshold: 0,
       notifyDuration: 4,

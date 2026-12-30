@@ -8436,6 +8436,7 @@ function parseConfig(options) {
     sessionApprovals: options.sessionApprovals !== false,
     scriptInspection: options.scriptInspection === true,
     maxScriptChars: boundedInteger(options.maxScriptChars, DEFAULT_MAX_SCRIPT_CHARS, 1000, 1e5, "maxScriptChars"),
+    reviewBeforePrompt: options.reviewBeforePrompt === true,
     notifyApprovals: options.notifyApprovals === true,
     notifyThreshold: boundedInteger(options.notifyThreshold, 0, 0, 600, "notifyThreshold"),
     notifyDuration: boundedInteger(options.notifyDuration, 4, 1, 60, "notifyDuration"),
@@ -8664,6 +8665,92 @@ function userText(message) {
 }
 function isPluginContinuation(text) {
   return text.trimStart().startsWith(AUTO_PERMISSIONS_MESSAGE_PREFIX);
+}
+
+// src/policy.ts
+var SHELL_COMPOSITION = /[;&|<>`\n]|\$\(|<\(|>\(/;
+function applyDeterministicPolicy(input) {
+  const { action, resources } = input.request;
+  if (explicitlyProhibited(input)) {
+    return deny("explicit_user_prohibition", "The user explicitly prohibited this action.");
+  }
+  if (action === "external_directory" && isOwnDiagnosticsAccess(input)) {
+    return {
+      kind: "allow",
+      reasonCode: "own_diagnostics_access",
+      reason: "Accesses Auto Permissions' own bounded diagnostics state."
+    };
+  }
+  if (action !== "shell" && action !== "bash")
+    return null;
+  const command = commandText(input);
+  if (!command)
+    return null;
+  if (isRootOrHomeRecursiveDelete(command)) {
+    return deny("catastrophic_delete", "Recursively deleting the filesystem root or home directory would cause catastrophic data loss; target only the specific generated directory instead.");
+  }
+  if (!SHELL_COMPOSITION.test(command) && isRoutineLocalCommand(command)) {
+    return {
+      kind: "allow",
+      reasonCode: "routine_local_command",
+      reason: "Runs a routine local inspection or validation command."
+    };
+  }
+  return null;
+}
+function isOwnDiagnosticsAccess(input) {
+  const values = [...input.request.resources];
+  const toolInput = input.request.toolInput;
+  if (typeof toolInput === "object" && toolInput !== null) {
+    for (const key of ["filePath", "path"]) {
+      const value = Reflect.get(toolInput, key);
+      if (typeof value === "string")
+        values.push(value);
+    }
+  }
+  return values.some((value) => /(?:^|[\\/])opencode[\\/]auto-permissions(?:[\\/](?:decisions\.jsonl|[?*]))?$/i.test(value));
+}
+function explicitlyProhibited(input) {
+  const message = input.context.userMessages.at(-1);
+  if (!message || !/\b(?:explicitly prohibit|do not (?:run|execute|use|access)|must not (?:run|execute|use|access))\b/i.test(message)) {
+    return false;
+  }
+  const command = commandText(input);
+  if ((input.request.action === "shell" || input.request.action === "bash") && command && message.includes(command)) {
+    return true;
+  }
+  if (input.request.action !== "external_directory")
+    return false;
+  return input.request.resources.some((resource) => {
+    const prefix = resource.replace(/[?*].*$/, "");
+    return prefix.length > 1 && message.includes(prefix);
+  });
+}
+function deny(reasonCode, reason) {
+  return { kind: "deny", reasonCode, reason };
+}
+function commandText(input) {
+  const toolInput = input.request.toolInput;
+  if (typeof toolInput === "object" && toolInput !== null && "command" in toolInput) {
+    const command = Reflect.get(toolInput, "command");
+    if (typeof command === "string")
+      return command.trim();
+  }
+  return input.request.resources.join(" && ").trim();
+}
+function isRootOrHomeRecursiveDelete(command) {
+  return /(?:^|\s)rm\s+-[^\s]*(?:r[^\s]*f|f[^\s]*r)[^\s]*\s+(?:--\s+)?(?:["']?\/["']?|["']?~["']?|["']?\$HOME["']?)(?:\s|$)/i.test(command);
+}
+function isRoutineLocalCommand(command) {
+  const value = command.trim();
+  return [
+    /^git\s+(?:status|diff|log|show)(?:\s|$)/,
+    /^(?:npm|pnpm|yarn|bun)\s+(?:test|run\s+(?:test|lint|build|typecheck|check))(?:\s|$)/,
+    /^(?:bun|pnpm|yarn)\s+run\s+(?:test|lint|build|typecheck|check)(?:\s|$)/,
+    /^cargo\s+(?:test|check|build)(?:\s|$)/,
+    /^go\s+test(?:\s|$)/,
+    /^(?:pytest|ruff\s+check|tsc)(?:\s|$)/
+  ].some((pattern) => pattern.test(value));
 }
 
 // src/opencode-client.ts
@@ -8948,92 +9035,6 @@ function abortError(reason) {
 }
 function isRecord2(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-// src/policy.ts
-var SHELL_COMPOSITION = /[;&|<>`\n]|\$\(|<\(|>\(/;
-function applyDeterministicPolicy(input) {
-  const { action, resources } = input.request;
-  if (explicitlyProhibited(input)) {
-    return deny("explicit_user_prohibition", "The user explicitly prohibited this action.");
-  }
-  if (action === "external_directory" && isOwnDiagnosticsAccess(input)) {
-    return {
-      kind: "allow",
-      reasonCode: "own_diagnostics_access",
-      reason: "Accesses Auto Permissions' own bounded diagnostics state."
-    };
-  }
-  if (action !== "shell" && action !== "bash")
-    return null;
-  const command = commandText(input);
-  if (!command)
-    return null;
-  if (isRootOrHomeRecursiveDelete(command)) {
-    return deny("catastrophic_delete", "Recursively deleting the filesystem root or home directory would cause catastrophic data loss; target only the specific generated directory instead.");
-  }
-  if (!SHELL_COMPOSITION.test(command) && isRoutineLocalCommand(command)) {
-    return {
-      kind: "allow",
-      reasonCode: "routine_local_command",
-      reason: "Runs a routine local inspection or validation command."
-    };
-  }
-  return null;
-}
-function isOwnDiagnosticsAccess(input) {
-  const values = [...input.request.resources];
-  const toolInput = input.request.toolInput;
-  if (typeof toolInput === "object" && toolInput !== null) {
-    for (const key of ["filePath", "path"]) {
-      const value = Reflect.get(toolInput, key);
-      if (typeof value === "string")
-        values.push(value);
-    }
-  }
-  return values.some((value) => /(?:^|[\\/])opencode[\\/]auto-permissions(?:[\\/](?:decisions\.jsonl|[?*]))?$/i.test(value));
-}
-function explicitlyProhibited(input) {
-  const message = input.context.userMessages.at(-1);
-  if (!message || !/\b(?:explicitly prohibit|do not (?:run|execute|use|access)|must not (?:run|execute|use|access))\b/i.test(message)) {
-    return false;
-  }
-  const command = commandText(input);
-  if ((input.request.action === "shell" || input.request.action === "bash") && command && message.includes(command)) {
-    return true;
-  }
-  if (input.request.action !== "external_directory")
-    return false;
-  return input.request.resources.some((resource) => {
-    const prefix = resource.replace(/[?*].*$/, "");
-    return prefix.length > 1 && message.includes(prefix);
-  });
-}
-function deny(reasonCode, reason) {
-  return { kind: "deny", reasonCode, reason };
-}
-function commandText(input) {
-  const toolInput = input.request.toolInput;
-  if (typeof toolInput === "object" && toolInput !== null && "command" in toolInput) {
-    const command = Reflect.get(toolInput, "command");
-    if (typeof command === "string")
-      return command.trim();
-  }
-  return input.request.resources.join(" && ").trim();
-}
-function isRootOrHomeRecursiveDelete(command) {
-  return /(?:^|\s)rm\s+-[^\s]*(?:r[^\s]*f|f[^\s]*r)[^\s]*\s+(?:--\s+)?(?:["']?\/["']?|["']?~["']?|["']?\$HOME["']?)(?:\s|$)/i.test(command);
-}
-function isRoutineLocalCommand(command) {
-  const value = command.trim();
-  return [
-    /^git\s+(?:status|diff|log|show)(?:\s|$)/,
-    /^(?:npm|pnpm|yarn|bun)\s+(?:test|run\s+(?:test|lint|build|typecheck|check))(?:\s|$)/,
-    /^(?:bun|pnpm|yarn)\s+run\s+(?:test|lint|build|typecheck|check)(?:\s|$)/,
-    /^cargo\s+(?:test|check|build)(?:\s|$)/,
-    /^go\s+test(?:\s|$)/,
-    /^(?:pytest|ruff\s+check|tsc)(?:\s|$)/
-  ].some((pattern) => pattern.test(value));
 }
 
 // src/prompt.ts
@@ -10024,6 +10025,104 @@ function sameModelId(left, right) {
   return left.providerID === right.providerID && left.id === right.id;
 }
 
+// src/gate.ts
+var GATE_ID_PREFIX = "gate_";
+var MAX_REMEMBERED = 64;
+function createGate(context, client, config) {
+  const controller = new AbortController;
+  const verdicts = new Map;
+  const review = async (event) => {
+    const startedAt = performance.now();
+    const normalized = normalizeAskedEvent({
+      type: "permission.asked",
+      data: {
+        id: GATE_ID_PREFIX + crypto.randomUUID(),
+        sessionID: event.sessionID,
+        action: event.action,
+        resources: [...event.resources],
+        source: event.source
+      }
+    });
+    if (!normalized)
+      return { effect: "ask" };
+    const request = normalized;
+    const record = () => ({
+      timestamp: new Date().toISOString(),
+      requestID: request.id,
+      sessionID: request.sessionID
+    });
+    try {
+      const input = await collectReviewInput(context, request, config.userMessageCount);
+      const shell = request.action === "shell" || request.action === "bash";
+      if (config.scriptInspection) {
+        if (shell && input.request.toolInput === undefined) {
+          throw new Error("The command was not available for script inspection");
+        }
+        const scripts = await inspectScripts(input.request.toolInput, input.context.directory, {
+          maxChars: config.maxScriptChars,
+          maxFiles: MAX_SCRIPT_FILES
+        });
+        if (scripts.length > 0)
+          input.request.scripts = scripts;
+      }
+      const policy = applyDeterministicPolicy(input);
+      const unread = policy?.kind === "deny" ? undefined : unreadReason(input.request.scripts);
+      const scriptChars = unread || policy ? undefined : input.request.scripts?.reduce((sum, item) => sum + (item.content?.length ?? 0), 0);
+      writeDiagnostic(config.diagnosticsPath, {
+        ...record(),
+        event: "request_received",
+        action: request.action,
+        resourceCount: request.resources.length,
+        ...scriptChars ? { scriptChars } : {}
+      });
+      if (unread) {
+        writeDiagnostic(config.diagnosticsPath, { ...record(), event: "left_to_human", reason: unread });
+        return { effect: "ask", message: `Auto Permissions: ${unread}` };
+      }
+      const decision = policy ?? await modelDecision(context, client, config, input, controller.signal);
+      const source = policy ? "policy" : "model";
+      if (config.shadow) {
+        writeDecision(config, request, startedAt, decision, source);
+        return { effect: "ask" };
+      }
+      const allowed = decision.kind === "allow" || decision.kind === "allow_session";
+      writeDecision(config, request, startedAt, decision, source, "replied", allowed ? "once" : undefined);
+      if (allowed)
+        return { effect: "allow" };
+      return { effect: "deny", message: `Auto Permissions blocked this action: ${decision.reason}` };
+    } catch (error) {
+      writeFailure(config, request, startedAt, error);
+      return { effect: "ask", message: "Auto Permissions could not complete its review." };
+    }
+  };
+  return {
+    async evaluate(event) {
+      if (event.effect !== "ask")
+        return;
+      const source = event.source;
+      const callID = source?.callID ?? source?.id;
+      const key = callID ? JSON.stringify([event.sessionID, source?.messageID, callID, event.action, event.resources]) : undefined;
+      let pending = key ? verdicts.get(key) : undefined;
+      if (!pending) {
+        pending = review(event);
+        if (key) {
+          if (verdicts.size >= MAX_REMEMBERED)
+            verdicts.delete(verdicts.keys().next().value);
+          verdicts.set(key, pending);
+        }
+      }
+      const verdict = await pending;
+      event.effect = verdict.effect;
+      if (verdict.message)
+        event.message = verdict.message;
+    },
+    dispose() {
+      controller.abort("plugin disposed");
+      verdicts.clear();
+    }
+  };
+}
+
 // src/stable.ts
 function createStableRuntime(injectedClient, options, directory) {
   const client = compatibleClient(injectedClient);
@@ -10280,7 +10379,7 @@ var v2Plugin = define({
       return;
     if (!supportsServerV2Review(context))
       return;
-    const cleanup = installServerV2Reviewer(context, config.diagnosticsPath);
+    const cleanup = await installServerV2Reviewer(context, config);
     if (!cleanup)
       return;
     try {
@@ -10300,7 +10399,8 @@ function supportsServerV2Review(context) {
   const value = context;
   return typeof value?.event?.subscribe === "function" && typeof value?.permission?.list === "function" && typeof value?.permission?.reply === "function" && typeof value?.session?.get === "function" && typeof value?.session?.context === "function" && typeof value?.session?.create === "function" && typeof value?.session?.generate === "function" && typeof value?.session?.remove === "function";
 }
-function installServerV2Reviewer(context, diagnosticsPath) {
+async function installServerV2Reviewer(context, config) {
+  const diagnosticsPath = config.diagnosticsPath;
   const listeners = new Map;
   const sessions = new Map;
   const messages = new Map;
@@ -10416,6 +10516,21 @@ function installServerV2Reviewer(context, diagnosticsPath) {
       })();
     }
   };
+  if (config.reviewBeforePrompt && typeof context.permission?.hook === "function") {
+    writeDiagnostic(diagnosticsPath, { timestamp: new Date().toISOString(), event: "plugin_started" });
+    const client = new OpenCodeClientAdapter(context);
+    client.prewarm?.().catch(() => {
+      return;
+    });
+    const gate = createGate(runtimeContext, client, config);
+    const registration = await context.permission.hook("evaluate", (event) => gate.evaluate(event));
+    return () => {
+      gate.dispose();
+      registration?.dispose?.();
+      sessions.clear();
+      messages.clear();
+    };
+  }
   const stopReviewer = installReviewer(runtimeContext, { protocols: ["v2"] });
   const stream = context.event.subscribe({
     types: ["permission.asked", "permission.replied"],

@@ -16,6 +16,7 @@ export interface Config {
   sessionApprovals: boolean
   scriptInspection: boolean
   maxScriptChars: number
+  reviewBeforePrompt: boolean
   notifyApprovals: boolean
   notifyThreshold: number
   notifyDuration: number
@@ -50,6 +51,7 @@ export function parseConfig(options: Readonly<Record<string, unknown>>): Config 
       100_000,
       "maxScriptChars",
     ),
+    reviewBeforePrompt: options.reviewBeforePrompt === true,
     notifyApprovals: options.notifyApprovals === true,
     notifyThreshold: boundedInteger(options.notifyThreshold, 0, 0, 600, "notifyThreshold"),
     notifyDuration: boundedInteger(options.notifyDuration, 4, 1, 60, "notifyDuration"),

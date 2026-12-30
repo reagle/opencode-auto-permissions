@@ -324,7 +324,7 @@ function isSensitiveTarget(value: string): boolean {
   return /(?:^|[\\/])(?:\.ssh|\.aws|\.gnupg|Keychains?|credentials?|tokens?)(?:[\\/]|$)|(?:^|[\\/])\.env(?:\.|$)/i.test(value)
 }
 
-function writeDecision(
+export function writeDecision(
   config: Config,
   request: PermissionRequest,
   startedAt: number,
@@ -352,7 +352,7 @@ function writeDecision(
   })
 }
 
-function writeFailure(config: Config, request: PermissionRequest, startedAt: number, error: unknown): void {
+export function writeFailure(config: Config, request: PermissionRequest, startedAt: number, error: unknown): void {
   const described = describeError(error)
   writeDiagnostic(config.diagnosticsPath, {
     timestamp: new Date().toISOString(),
@@ -395,7 +395,7 @@ function cancelReview(config: Config, inFlight: Map<string, AbortController>, re
   controller.abort("permission resolved")
 }
 
-async function modelDecision(
+export async function modelDecision(
   context: RuntimeContext,
   client: ReviewerClient,
   config: Config,

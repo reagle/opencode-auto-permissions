@@ -4,6 +4,7 @@ import { collectReviewInput, normalizeAskedEvent } from "./context.ts"
 import { applyDeterministicPolicy } from "./policy.ts"
 import { MAX_SCRIPT_FILES, inspectScripts, unreadReason } from "./scripts.ts"
 import type { DiagnosticRecord } from "./diagnostics.ts"
+import { GATE_ID_PREFIX } from "./gate.ts"
 import type { RuntimeContext } from "./types.ts"
 
 // Rough fit to reviews by a local 35B model. Model speed and server load vary, so this only sets expectations.
@@ -15,6 +16,74 @@ const POLL_MILLISECONDS = 250
 
 type ToastInput = Parameters<NonNullable<RuntimeContext["showToast"]>>[0]
 
+const SEE_PROMPT = 'Please see the "Permission required" prompt.'
+
+function estimatedSeconds(characters: number): number {
+  return BASE_SECONDS + characters * SECONDS_PER_CHARACTER
+}
+
+/**
+ * With `reviewBeforePrompt` no prompt is published while a review runs, so this
+ * client learns everything by following the diagnostics file.
+ */
+function followGate(context: RuntimeContext, path: string, config: Config): () => void {
+  const since = new Date().toISOString()
+  const shown = new Set<string>()
+  const toast = (title: string, message: string, variant: string, seconds: number) =>
+    context.showToast?.({ title, message, variant: variant as "info", duration: seconds * 1000 })
+
+  const show = (record: DiagnosticRecord) => {
+    if (record.event === "request_received") {
+      const seconds = estimatedSeconds(record.scriptChars ?? 0)
+      if (seconds > NOTICE_AFTER_SECONDS) {
+        toast("Auto Permissions: reviewing", `Reviewing a large script, about ${Math.round(seconds)} s.`, "info", Math.round(seconds))
+      }
+    } else if (record.event === "left_to_human") {
+      toast("Auto Permissions: needs your answer", `${record.reason ?? "A script was not read."} ${SEE_PROMPT}`, "warning", 10)
+    } else if (record.event === "failure") {
+      toast("Auto Permissions: needs your answer", `The review failed. ${SEE_PROMPT}`, "warning", 10)
+    } else if (record.event === "decision" && !record.shadow) {
+      if (record.decision === "deny") {
+        toast("Auto Permissions: blocked", record.reason ?? "", "warning", config.notifyDuration)
+      } else if (config.notifyApprovals && (record.elapsedMs ?? 0) >= config.notifyThreshold * 1_000) {
+        toast("Auto Permissions: approved", record.reason ?? "", "info", config.notifyDuration)
+      }
+    }
+  }
+
+  const poll = async () => {
+    const text = await readFile(path, "utf8").catch(() => "")
+    for (const line of text.split("\n")) {
+      let record: DiagnosticRecord
+      try {
+        record = JSON.parse(line)
+      } catch {
+        continue
+      }
+      if (!record.requestID?.startsWith(GATE_ID_PREFIX) || record.timestamp < since) continue
+      // The file is shared by every OpenCode process; report only this client's sessions.
+      if (!record.sessionID || !context.data.session.get(record.sessionID)) continue
+      const key = `${record.requestID} ${record.event}`
+      if (shown.has(key)) continue
+      if (shown.size >= MAX_REMEMBERED * 4) shown.delete(shown.values().next().value!)
+      shown.add(key)
+      show(record)
+    }
+  }
+
+  let busy = false
+  const timer = setInterval(() => {
+    if (busy) return
+    busy = true
+    void poll()
+      .catch(() => undefined)
+      .finally(() => {
+        busy = false
+      })
+  }, POLL_MILLISECONDS)
+  timer.unref?.()
+  return () => clearInterval(timer)
+}
 /**
  * Waits for the server's verdict on a request in its diagnostics file, which is
  * the only way it reaches this client. Returns the toast to display for a
@@ -73,6 +142,9 @@ async function verdictToast(
  */
 export function installReviewNotices(context: RuntimeContext): (() => void) | undefined {
   const config = parseConfig(context.options)
+  if (config.reviewBeforePrompt) {
+    return config.diagnosticsPath ? followGate(context, config.diagnosticsPath, config) : undefined
+  }
   // Verdicts are read back from the diagnostics file, so they need `debug`.
   const verdictsPath = config.diagnosticsPath
   if (!config.scriptInspection && !verdictsPath) return undefined
@@ -106,7 +178,7 @@ export function installReviewNotices(context: RuntimeContext): (() => void) | un
       if (applyDeterministicPolicy(input)?.kind === "deny") return
       context.showToast?.({
         title: "Auto Permissions: needs your answer",
-        message: `${unread} Please see the "Permission required" prompt.`,
+        message: `${unread} ${SEE_PROMPT}`,
         variant: "warning",
         duration: 10_000,
       })

@@ -1,9 +1,10 @@
 import { Plugin as V2Plugin } from "@opencode-ai/plugin"
 import { REVIEWER_AGENT_ID, REVIEWER_SYSTEM_PROMPT, SERVER_REVIEW_MARKER } from "./agent.ts"
-import { parseConfig } from "./config.ts"
+import { parseConfig, type Config } from "./config.ts"
 import { denialContinuation, sameLocation, SERVER_PLUGIN_ID } from "./context.ts"
 import { describeError, writeDiagnostic } from "./diagnostics.ts"
-import { REVIEWER_DIRECTORY } from "./opencode-client.ts"
+import { createGate, type Evaluation } from "./gate.ts"
+import { OpenCodeClientAdapter, REVIEWER_DIRECTORY } from "./opencode-client.ts"
 import { installReviewer } from "./reviewer.ts"
 import { createStableRuntime, protocolForVersion } from "./stable.ts"
 import type { PermissionRequest, RuntimeContext } from "./types.ts"
@@ -32,7 +33,7 @@ const v2Plugin = V2Plugin.define({
     if (config.runtime === "stable") return
     if (context.location?.directory === REVIEWER_DIRECTORY) return
     if (!supportsServerV2Review(context)) return
-    const cleanup = installServerV2Reviewer(context, config.diagnosticsPath)
+    const cleanup = await installServerV2Reviewer(context, config)
     if (!cleanup) return
     try {
       // Advertise that this location has an active server reviewer. The TUI
@@ -65,7 +66,8 @@ function supportsServerV2Review(context: unknown): boolean {
   )
 }
 
-function installServerV2Reviewer(context: any, diagnosticsPath: string | undefined): () => void {
+async function installServerV2Reviewer(context: any, config: Config): Promise<() => void> {
+  const diagnosticsPath = config.diagnosticsPath
   const listeners = new Map<string, Set<(event: unknown) => void>>()
   const sessions = new Map<string, { id: string; parentID?: string; location?: { directory?: string; workspaceID?: string } }>()
   const messages = new Map<string, unknown[]>()
@@ -179,6 +181,22 @@ function installServerV2Reviewer(context: any, diagnosticsPath: string | undefin
         }
       })()
     },
+  }
+
+  // With the gate, verdicts are given before a prompt exists, so there are no
+  // prompts to watch: one that does appear is for the user to answer.
+  if (config.reviewBeforePrompt && typeof context.permission?.hook === "function") {
+    writeDiagnostic(diagnosticsPath, { timestamp: new Date().toISOString(), event: "plugin_started" })
+    const client = new OpenCodeClientAdapter(context)
+    void client.prewarm?.().catch(() => undefined)
+    const gate = createGate(runtimeContext, client, config)
+    const registration = await context.permission.hook("evaluate", (event: Evaluation) => gate.evaluate(event))
+    return () => {
+      gate.dispose()
+      void registration?.dispose?.()
+      sessions.clear()
+      messages.clear()
+    }
   }
 
   const stopReviewer = installReviewer(runtimeContext, { protocols: ["v2"] })

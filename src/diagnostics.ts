@@ -26,6 +26,7 @@ export interface DiagnosticRecord {
   protocol?: PermissionRequest["protocol"]
   action?: string
   resourceCount?: number
+  scriptChars?: number
   elapsedMs?: number
   source?: "policy" | "model" | "session"
   decision?: Decision["kind"]

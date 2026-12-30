@@ -449,6 +449,7 @@ function parseConfig(options) {
     sessionApprovals: options.sessionApprovals !== false,
     scriptInspection: options.scriptInspection === true,
     maxScriptChars: boundedInteger(options.maxScriptChars, DEFAULT_MAX_SCRIPT_CHARS, 1000, 1e5, "maxScriptChars"),
+    reviewBeforePrompt: options.reviewBeforePrompt === true,
     notifyApprovals: options.notifyApprovals === true,
     notifyThreshold: boundedInteger(options.notifyThreshold, 0, 0, 600, "notifyThreshold"),
     notifyDuration: boundedInteger(options.notifyDuration, 4, 1, 60, "notifyDuration"),
@@ -1152,119 +1153,6 @@ function closingQuote(command, start, substitutions) {
       return index;
   }
   return command.length;
-}
-
-// src/notices.ts
-var BASE_SECONDS = 1.5;
-var SECONDS_PER_CHARACTER = 0.000036;
-var NOTICE_AFTER_SECONDS = 3;
-var MAX_REMEMBERED = 64;
-var POLL_MILLISECONDS = 250;
-async function verdictToast(path, requestID, config, waitUntil, stopped) {
-  const minimumMs = config.notifyThreshold * 1000;
-  const duration = config.notifyDuration * 1000;
-  while (!stopped()) {
-    const text = await readFile2(path, "utf8").catch(() => "");
-    for (const line of text.split(`
-`)) {
-      if (!line.includes(requestID))
-        continue;
-      let record;
-      try {
-        record = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      if (record.requestID !== requestID)
-        continue;
-      if (record.event === "left_to_human" && record.reason) {
-        return { title: "Auto Permissions: needs your answer", message: record.reason, variant: "warning", duration };
-      }
-      if (record.event === "failure" || record.event === "left_to_human" || record.event === "request_cancelled") {
-        return;
-      }
-      if (record.event !== "decision")
-        continue;
-      if (record.shadow || record.replyResult !== "replied")
-        return;
-      if (record.decision === "deny") {
-        return { title: "Auto Permissions: blocked", message: record.reason ?? "", variant: "warning", duration };
-      }
-      const approved = record.decision === "allow" || record.decision === "allow_session";
-      if (approved && config.notifyApprovals && (record.elapsedMs ?? 0) >= minimumMs) {
-        return { title: "Auto Permissions: approved", message: record.reason ?? "", variant: "info", duration };
-      }
-      return;
-    }
-    if (Date.now() >= waitUntil)
-      return;
-    await new Promise((resolve) => setTimeout(resolve, POLL_MILLISECONDS));
-  }
-  return;
-}
-function installReviewNotices(context) {
-  const config = parseConfig(context.options);
-  const verdictsPath = config.diagnosticsPath;
-  if (!config.scriptInspection && !verdictsPath)
-    return;
-  const seen = new Set;
-  let stopped = false;
-  const reportVerdict = async (path, requestID) => {
-    const waitUntil = Date.now() + config.timeoutMs * 2;
-    const toast = await verdictToast(path, requestID, config, waitUntil, () => stopped);
-    if (!toast || stopped)
-      return;
-    context.showToast?.(toast);
-  };
-  const announce = async (event) => {
-    const request = normalizeAskedEvent(event);
-    if (!request || seen.has(request.id))
-      return;
-    if (seen.size >= MAX_REMEMBERED)
-      seen.delete(seen.values().next().value);
-    seen.add(request.id);
-    if (verdictsPath)
-      reportVerdict(verdictsPath, request.id).catch(() => {
-        return;
-      });
-    if (!config.scriptInspection)
-      return;
-    const input = await collectReviewInput(context, request, config.userMessageCount);
-    const scripts = await inspectScripts(input.request.toolInput, input.context.directory, {
-      maxChars: config.maxScriptChars,
-      maxFiles: MAX_SCRIPT_FILES
-    });
-    const unread = unreadReason(scripts);
-    if (unread) {
-      if (applyDeterministicPolicy(input)?.kind === "deny")
-        return;
-      context.showToast?.({
-        title: "Auto Permissions: needs your answer",
-        message: `${unread} Please see the "Permission required" prompt.`,
-        variant: "warning",
-        duration: 1e4
-      });
-      return;
-    }
-    const characters = scripts.reduce((total, script) => total + (script.content?.length ?? 0), 0);
-    const seconds = BASE_SECONDS + characters * SECONDS_PER_CHARACTER;
-    if (seconds <= NOTICE_AFTER_SECONDS)
-      return;
-    context.showToast?.({
-      title: "Auto Permissions: reviewing",
-      message: `Reviewing a large script, about ${Math.round(seconds)} s.`,
-      variant: "info",
-      duration: Math.round(seconds * 1000)
-    });
-  };
-  const listen = (type) => context.data.on(type, (event) => void announce(event).catch(() => {
-    return;
-  }));
-  const off = [listen("permission.asked"), listen("permission.v2.asked")];
-  return () => {
-    stopped = true;
-    off.forEach((stop) => stop());
-  };
 }
 
 // src/opencode-client.ts
@@ -1976,6 +1864,283 @@ async function singleModelDecision(client, config, input, parentSignal, model) {
 }
 function sameModelId(left, right) {
   return left.providerID === right.providerID && left.id === right.id;
+}
+
+// src/gate.ts
+var GATE_ID_PREFIX = "gate_";
+var MAX_REMEMBERED = 64;
+function createGate(context, client, config) {
+  const controller = new AbortController;
+  const verdicts = new Map;
+  const review = async (event) => {
+    const startedAt = performance.now();
+    const normalized = normalizeAskedEvent({
+      type: "permission.asked",
+      data: {
+        id: GATE_ID_PREFIX + crypto.randomUUID(),
+        sessionID: event.sessionID,
+        action: event.action,
+        resources: [...event.resources],
+        source: event.source
+      }
+    });
+    if (!normalized)
+      return { effect: "ask" };
+    const request = normalized;
+    const record = () => ({
+      timestamp: new Date().toISOString(),
+      requestID: request.id,
+      sessionID: request.sessionID
+    });
+    try {
+      const input = await collectReviewInput(context, request, config.userMessageCount);
+      const shell = request.action === "shell" || request.action === "bash";
+      if (config.scriptInspection) {
+        if (shell && input.request.toolInput === undefined) {
+          throw new Error("The command was not available for script inspection");
+        }
+        const scripts = await inspectScripts(input.request.toolInput, input.context.directory, {
+          maxChars: config.maxScriptChars,
+          maxFiles: MAX_SCRIPT_FILES
+        });
+        if (scripts.length > 0)
+          input.request.scripts = scripts;
+      }
+      const policy = applyDeterministicPolicy(input);
+      const unread = policy?.kind === "deny" ? undefined : unreadReason(input.request.scripts);
+      const scriptChars = unread || policy ? undefined : input.request.scripts?.reduce((sum, item) => sum + (item.content?.length ?? 0), 0);
+      writeDiagnostic(config.diagnosticsPath, {
+        ...record(),
+        event: "request_received",
+        action: request.action,
+        resourceCount: request.resources.length,
+        ...scriptChars ? { scriptChars } : {}
+      });
+      if (unread) {
+        writeDiagnostic(config.diagnosticsPath, { ...record(), event: "left_to_human", reason: unread });
+        return { effect: "ask", message: `Auto Permissions: ${unread}` };
+      }
+      const decision = policy ?? await modelDecision(context, client, config, input, controller.signal);
+      const source = policy ? "policy" : "model";
+      if (config.shadow) {
+        writeDecision(config, request, startedAt, decision, source);
+        return { effect: "ask" };
+      }
+      const allowed = decision.kind === "allow" || decision.kind === "allow_session";
+      writeDecision(config, request, startedAt, decision, source, "replied", allowed ? "once" : undefined);
+      if (allowed)
+        return { effect: "allow" };
+      return { effect: "deny", message: `Auto Permissions blocked this action: ${decision.reason}` };
+    } catch (error) {
+      writeFailure(config, request, startedAt, error);
+      return { effect: "ask", message: "Auto Permissions could not complete its review." };
+    }
+  };
+  return {
+    async evaluate(event) {
+      if (event.effect !== "ask")
+        return;
+      const source = event.source;
+      const callID = source?.callID ?? source?.id;
+      const key = callID ? JSON.stringify([event.sessionID, source?.messageID, callID, event.action, event.resources]) : undefined;
+      let pending = key ? verdicts.get(key) : undefined;
+      if (!pending) {
+        pending = review(event);
+        if (key) {
+          if (verdicts.size >= MAX_REMEMBERED)
+            verdicts.delete(verdicts.keys().next().value);
+          verdicts.set(key, pending);
+        }
+      }
+      const verdict = await pending;
+      event.effect = verdict.effect;
+      if (verdict.message)
+        event.message = verdict.message;
+    },
+    dispose() {
+      controller.abort("plugin disposed");
+      verdicts.clear();
+    }
+  };
+}
+
+// src/notices.ts
+var BASE_SECONDS = 1.5;
+var SECONDS_PER_CHARACTER = 0.000036;
+var NOTICE_AFTER_SECONDS = 3;
+var MAX_REMEMBERED2 = 64;
+var POLL_MILLISECONDS = 250;
+var SEE_PROMPT = 'Please see the "Permission required" prompt.';
+function estimatedSeconds(characters) {
+  return BASE_SECONDS + characters * SECONDS_PER_CHARACTER;
+}
+function followGate(context, path, config) {
+  const since = new Date().toISOString();
+  const shown = new Set;
+  const toast = (title, message, variant, seconds) => context.showToast?.({ title, message, variant, duration: seconds * 1000 });
+  const show = (record) => {
+    if (record.event === "request_received") {
+      const seconds = estimatedSeconds(record.scriptChars ?? 0);
+      if (seconds > NOTICE_AFTER_SECONDS) {
+        toast("Auto Permissions: reviewing", `Reviewing a large script, about ${Math.round(seconds)} s.`, "info", Math.round(seconds));
+      }
+    } else if (record.event === "left_to_human") {
+      toast("Auto Permissions: needs your answer", `${record.reason ?? "A script was not read."} ${SEE_PROMPT}`, "warning", 10);
+    } else if (record.event === "failure") {
+      toast("Auto Permissions: needs your answer", `The review failed. ${SEE_PROMPT}`, "warning", 10);
+    } else if (record.event === "decision" && !record.shadow) {
+      if (record.decision === "deny") {
+        toast("Auto Permissions: blocked", record.reason ?? "", "warning", config.notifyDuration);
+      } else if (config.notifyApprovals && (record.elapsedMs ?? 0) >= config.notifyThreshold * 1000) {
+        toast("Auto Permissions: approved", record.reason ?? "", "info", config.notifyDuration);
+      }
+    }
+  };
+  const poll = async () => {
+    const text = await readFile2(path, "utf8").catch(() => "");
+    for (const line of text.split(`
+`)) {
+      let record;
+      try {
+        record = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!record.requestID?.startsWith(GATE_ID_PREFIX) || record.timestamp < since)
+        continue;
+      if (!record.sessionID || !context.data.session.get(record.sessionID))
+        continue;
+      const key = `${record.requestID} ${record.event}`;
+      if (shown.has(key))
+        continue;
+      if (shown.size >= MAX_REMEMBERED2 * 4)
+        shown.delete(shown.values().next().value);
+      shown.add(key);
+      show(record);
+    }
+  };
+  let busy = false;
+  const timer = setInterval(() => {
+    if (busy)
+      return;
+    busy = true;
+    poll().catch(() => {
+      return;
+    }).finally(() => {
+      busy = false;
+    });
+  }, POLL_MILLISECONDS);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
+async function verdictToast(path, requestID, config, waitUntil, stopped) {
+  const minimumMs = config.notifyThreshold * 1000;
+  const duration = config.notifyDuration * 1000;
+  while (!stopped()) {
+    const text = await readFile2(path, "utf8").catch(() => "");
+    for (const line of text.split(`
+`)) {
+      if (!line.includes(requestID))
+        continue;
+      let record;
+      try {
+        record = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (record.requestID !== requestID)
+        continue;
+      if (record.event === "left_to_human" && record.reason) {
+        return { title: "Auto Permissions: needs your answer", message: record.reason, variant: "warning", duration };
+      }
+      if (record.event === "failure" || record.event === "left_to_human" || record.event === "request_cancelled") {
+        return;
+      }
+      if (record.event !== "decision")
+        continue;
+      if (record.shadow || record.replyResult !== "replied")
+        return;
+      if (record.decision === "deny") {
+        return { title: "Auto Permissions: blocked", message: record.reason ?? "", variant: "warning", duration };
+      }
+      const approved = record.decision === "allow" || record.decision === "allow_session";
+      if (approved && config.notifyApprovals && (record.elapsedMs ?? 0) >= minimumMs) {
+        return { title: "Auto Permissions: approved", message: record.reason ?? "", variant: "info", duration };
+      }
+      return;
+    }
+    if (Date.now() >= waitUntil)
+      return;
+    await new Promise((resolve) => setTimeout(resolve, POLL_MILLISECONDS));
+  }
+  return;
+}
+function installReviewNotices(context) {
+  const config = parseConfig(context.options);
+  if (config.reviewBeforePrompt) {
+    return config.diagnosticsPath ? followGate(context, config.diagnosticsPath, config) : undefined;
+  }
+  const verdictsPath = config.diagnosticsPath;
+  if (!config.scriptInspection && !verdictsPath)
+    return;
+  const seen = new Set;
+  let stopped = false;
+  const reportVerdict = async (path, requestID) => {
+    const waitUntil = Date.now() + config.timeoutMs * 2;
+    const toast = await verdictToast(path, requestID, config, waitUntil, () => stopped);
+    if (!toast || stopped)
+      return;
+    context.showToast?.(toast);
+  };
+  const announce = async (event) => {
+    const request = normalizeAskedEvent(event);
+    if (!request || seen.has(request.id))
+      return;
+    if (seen.size >= MAX_REMEMBERED2)
+      seen.delete(seen.values().next().value);
+    seen.add(request.id);
+    if (verdictsPath)
+      reportVerdict(verdictsPath, request.id).catch(() => {
+        return;
+      });
+    if (!config.scriptInspection)
+      return;
+    const input = await collectReviewInput(context, request, config.userMessageCount);
+    const scripts = await inspectScripts(input.request.toolInput, input.context.directory, {
+      maxChars: config.maxScriptChars,
+      maxFiles: MAX_SCRIPT_FILES
+    });
+    const unread = unreadReason(scripts);
+    if (unread) {
+      if (applyDeterministicPolicy(input)?.kind === "deny")
+        return;
+      context.showToast?.({
+        title: "Auto Permissions: needs your answer",
+        message: `${unread} ${SEE_PROMPT}`,
+        variant: "warning",
+        duration: 1e4
+      });
+      return;
+    }
+    const characters = scripts.reduce((total, script) => total + (script.content?.length ?? 0), 0);
+    const seconds = BASE_SECONDS + characters * SECONDS_PER_CHARACTER;
+    if (seconds <= NOTICE_AFTER_SECONDS)
+      return;
+    context.showToast?.({
+      title: "Auto Permissions: reviewing",
+      message: `Reviewing a large script, about ${Math.round(seconds)} s.`,
+      variant: "info",
+      duration: Math.round(seconds * 1000)
+    });
+  };
+  const listen = (type) => context.data.on(type, (event) => void announce(event).catch(() => {
+    return;
+  }));
+  const off = [listen("permission.asked"), listen("permission.v2.asked")];
+  return () => {
+    stopped = true;
+    off.forEach((stop) => stop());
+  };
 }
 
 // src/stable.ts

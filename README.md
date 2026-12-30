@@ -133,6 +133,7 @@ The plugin tuple accepts these options:
 | `userMessageCount` | `8` | Recent user messages included in review context, from 1 to 20. |
 | `scriptInspection` | `false` | Send the contents of local scripts a shell command would run to the reviewer. See [Script Inspection](#script-inspection). |
 | `maxScriptChars` | `16000` | Bytes read from each script, from 1,000 to 100,000. A longer script is not reviewed: the permission prompt is left for you to answer. |
+| `reviewBeforePrompt` | `false` | Experimental, server-side V2 only. Review inside OpenCode's permission hook, so approved and blocked requests never show a prompt. A request that needs you still prompts. Sessions cannot reuse approvals in this mode, and pop-ups need `debug`. |
 | `notifyApprovals` | `false` | Show a pop-up with the reason each time a request is approved for you. With server-side review this reads the diagnostics file, so it also needs `debug`. |
 | `notifyThreshold` | `0` | With `notifyApprovals`, only show the pop-up if the review took at least this many seconds, from 0 to 600. |
 | `notifyDuration` | `4` | Seconds the approval pop-up stays on screen, from 1 to 60. |

@@ -65,6 +65,58 @@ async function noticesFor(command: string, options: Record<string, unknown>) {
   return messages
 }
 
+describe("review notices before the prompt", () => {
+  test("reports gate verdicts from the diagnostics file, once", async () => {
+    const path = join(dir, "gate.jsonl")
+    writeFileSync(path, "")
+    const messages: string[] = []
+    const context = {
+      options: { reviewBeforePrompt: true, notifyApprovals: true, debug: path },
+      client: {},
+      data: { on: () => () => {}, session: { get: (id: string) => (id === "ses_1" ? { id } : undefined) } },
+      showToast: (input: { message: string }) => messages.push(input.message),
+    } as unknown as RuntimeContext
+    const dispose = installReviewNotices(context)
+    const record = (sessionID: string, fields: Record<string, unknown>) =>
+      JSON.stringify({ timestamp: new Date().toISOString(), requestID: `gate_${sessionID}`, sessionID, ...fields })
+    writeFileSync(
+      path,
+      [
+        record("ses_1", { event: "decision", decision: "allow", reason: "Lists files.", elapsedMs: 900 }),
+        record("ses_other", { event: "decision", decision: "allow", reason: "Not mine.", elapsedMs: 900 }),
+      ].join("\n"),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 600))
+    dispose?.()
+    expect(messages).toEqual(["Lists files."])
+  })
+
+  test("shows only the reason a script was not read in gate mode", async () => {
+    const path = join(dir, "gate-truncated.jsonl")
+    writeFileSync(path, "")
+    const messages: string[] = []
+    const context = {
+      options: { reviewBeforePrompt: true, scriptInspection: true, debug: path },
+      client: {},
+      data: { on: () => () => {}, session: { get: (id: string) => (id === "ses_1" ? { id } : undefined) } },
+      showToast: (input: { message: string }) => messages.push(input.message),
+    } as unknown as RuntimeContext
+    const dispose = installReviewNotices(context)
+    const record = (fields: Record<string, unknown>) =>
+      JSON.stringify({ timestamp: new Date().toISOString(), requestID: "gate_trunc", sessionID: "ses_1", ...fields })
+    writeFileSync(
+      path,
+      [
+        record({ event: "request_received", action: "shell", resourceCount: 1 }),
+        record({ event: "left_to_human", reason: "A script contains binary data." }),
+      ].join("\n"),
+    )
+    await new Promise((resolve) => setTimeout(resolve, 600))
+    dispose?.()
+    expect(messages).toEqual(['A script contains binary data. Please see the "Permission required" prompt.'])
+  })
+})
+
 describe("review notices", () => {
   const on = { scriptInspection: true, maxScriptChars: 100_000 }
 
