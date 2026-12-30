@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { installReviewer } from "../src/reviewer.ts"
@@ -201,7 +201,9 @@ describe("installReviewer", () => {
   })
 
   test("leaves a shell request to the user when scriptInspection is enabled and toolInput is unavailable", async () => {
-    const app = harness({ scriptInspection: true })
+    const dir = mkdtempSync(join(tmpdir(), "left-"))
+    const path = join(dir, "decisions.jsonl")
+    const app = harness({ scriptInspection: true, debug: path })
     let reviews = 0
     app.client.generate = async () => {
       reviews++
@@ -223,8 +225,10 @@ describe("installReviewer", () => {
       expect(reviews).toBe(0)
       expect(app.replies).toHaveLength(0)
       expect(app.toasts).toHaveLength(1)
+      expect(readFileSync(path, "utf8")).toContain('"reason":"The command was unavailable')
     } finally {
       dispose()
+      rmSync(dir, { recursive: true, force: true })
     }
   })
 
@@ -425,6 +429,33 @@ describe("installReviewer", () => {
     dispose()
   })
 
+  test("reports an approval when asked to", async () => {
+    const app = harness({ notifyApprovals: true })
+    app.client.generate = async () => ({ decision: "allow", reasonCode: "tests", reason: "Runs the tests." })
+    app.requests.push(request("pnpm test"))
+    const dispose = installReviewer(app.context, { client: app.client })
+
+    app.emit("permission.v2.asked", app.requests[0])
+    await settle()
+
+    expect(app.toasts).toEqual(["Auto Permissions: approved"])
+    dispose()
+  })
+
+  test("does not report an approval quicker than the threshold", async () => {
+    const app = harness({ notifyApprovals: true, notifyThreshold: 3 })
+    app.client.generate = async () => ({ decision: "allow", reasonCode: "tests", reason: "Runs the tests." })
+    app.requests.push(request("pnpm test"))
+    const dispose = installReviewer(app.context, { client: app.client })
+
+    app.emit("permission.v2.asked", app.requests[0])
+    await settle()
+
+    expect(app.replies).toHaveLength(1)
+    expect(app.toasts).toEqual([])
+    dispose()
+  })
+
   test("reuses an approved narrow pattern without another model call", async () => {
     const app = harness()
     let reviews = 0
@@ -549,7 +580,7 @@ describe("installReviewer", () => {
     await settle()
 
     expect(app.replies[0]).toMatchObject({ reply: "reject", message: expect.stringContaining("blocked") })
-    expect(app.toasts).toEqual(["Blocked"])
+    expect(app.toasts).toEqual(["Auto Permissions: blocked"])
     expect(app.resumptions).toEqual([
       {
         sessionID: "ses_root",
@@ -570,7 +601,7 @@ describe("installReviewer", () => {
 
     expect(app.replies[0]).toMatchObject({ reply: "reject", message: expect.stringContaining("safer alternative") })
     expect(app.requests).toHaveLength(0)
-    expect(app.toasts).toEqual(["Blocked"])
+    expect(app.toasts).toEqual(["Auto Permissions: blocked"])
     expect(app.resumptions).toEqual([
       { sessionID: "ses_root", reason: "Authorization is missing; continue with a safer alternative.", kind: "denied" },
     ])
@@ -594,7 +625,7 @@ describe("installReviewer", () => {
 
     expect(app.replies[0]).toMatchObject({ reply: "reject", message: expect.stringContaining("timed out") })
     expect(app.requests).toHaveLength(0)
-    expect(app.toasts).toEqual(["Blocked"])
+    expect(app.toasts).toEqual(["Auto Permissions: blocked"])
     expect(app.resumptions[0]).toMatchObject({ kind: "review_failed" })
     expect(app.resumptions[0]?.reason).toContain("not a safety denial")
     expect(failures).toHaveLength(1)

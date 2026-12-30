@@ -8436,6 +8436,9 @@ function parseConfig(options) {
     sessionApprovals: options.sessionApprovals !== false,
     scriptInspection: options.scriptInspection === true,
     maxScriptChars: boundedInteger(options.maxScriptChars, DEFAULT_MAX_SCRIPT_CHARS, 1000, 1e5, "maxScriptChars"),
+    notifyApprovals: options.notifyApprovals === true,
+    notifyThreshold: boundedInteger(options.notifyThreshold, 0, 0, 600, "notifyThreshold"),
+    notifyDuration: boundedInteger(options.notifyDuration, 4, 1, 60, "notifyDuration"),
     runtime: parseRuntime(options.runtime),
     diagnosticsPath: parseDiagnosticsPath(options.debug)
   };
@@ -9705,15 +9708,17 @@ async function reviewAndReply(context, client, config, request, parentSignal, ov
   const shell = request.action === "shell" || request.action === "bash";
   if (config.scriptInspection) {
     if (shell && input.request.toolInput === undefined) {
+      const message = 'The command was unavailable for script inspection. Please see the "Permission required" prompt.';
       writeDiagnostic(config.diagnosticsPath, {
         timestamp: new Date().toISOString(),
         requestID: request.id,
         sessionID: request.sessionID,
-        event: "left_to_human"
+        event: "left_to_human",
+        reason: message
       });
       context.showToast?.({
         title: "Auto Permissions: needs your answer",
-        message: 'The command was unavailable for script inspection. Please see the "Permission required" prompt.',
+        message,
         variant: "warning",
         duration: 8000
       });
@@ -9786,6 +9791,11 @@ async function reviewAndReply(context, client, config, request, parentSignal, ov
       protocol: request.protocol
     });
     writeDecision(config, request, startedAt, decision, decisionSource(policyDecision, cachedDecision), result, reply === "always" ? "session" : "once");
+    const slowEnough = performance.now() - startedAt >= config.notifyThreshold * 1000;
+    if (config.notifyApprovals && slowEnough && result === "replied") {
+      const duration = config.notifyDuration * 1000;
+      context.showToast?.({ title: "Auto Permissions: approved", message: decision.reason, variant: "info", duration });
+    }
     return;
   }
   const result = await client.reply({
@@ -9795,7 +9805,7 @@ async function reviewAndReply(context, client, config, request, parentSignal, ov
     message: `Auto Permissions blocked this action: ${decision.reason}`,
     protocol: request.protocol
   });
-  context.showToast?.({ title: "Blocked", message: decision.reason, variant: "warning", duration: 4000 });
+  context.showToast?.({ title: "Auto Permissions: blocked", message: decision.reason, variant: "warning", duration: 4000 });
   writeDecision(config, request, startedAt, decision, decisionSource(policyDecision, cachedDecision), result);
   if (result === "replied")
     context.resumeAfterDenial?.(request.sessionID, decision.reason, "denied");
@@ -9814,7 +9824,7 @@ async function rejectAfterFailure(context, client, config, request, startedAt, e
     message: `Auto Permissions blocked this action: ${reason}`,
     protocol: request.protocol
   });
-  context.showToast?.({ title: "Blocked", message: reason, variant: "warning", duration: 4000 });
+  context.showToast?.({ title: "Auto Permissions: blocked", message: reason, variant: "warning", duration: 4000 });
   if (result === "replied")
     context.resumeAfterDenial?.(request.sessionID, reason, "review_failed");
 }

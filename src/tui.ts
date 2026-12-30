@@ -4,6 +4,7 @@ import { REVIEWER_AGENT_ID, SERVER_REVIEW_MARKER } from "./agent.ts"
 import { denialContinuation, sameLocation, SERVER_PLUGIN_ID } from "./context.ts"
 import { parseConfig } from "./config.ts"
 import { describeError, writeDiagnostic } from "./diagnostics.ts"
+import { installReviewNotices } from "./notices.ts"
 import { installReviewer } from "./reviewer.ts"
 import { protocolForVersion } from "./stable.ts"
 import type { DenialKind, RuntimeContext } from "./types.ts"
@@ -14,7 +15,8 @@ export const id = "opencode.auto-permissions"
 const plugin = Plugin.define({
   id,
   async setup(context) {
-    if (await serverOwnsV2Review(context)) return
+    // With a server reviewer, this client only reports on slow or skipped reviews.
+    if (await serverOwnsV2Review(context)) return installReviewNotices(fromContext(context))
     const dispose = installReviewer(fromContext(context), { protocols: ["v2"] })
     return reconcileServerOwnership(context, dispose)
   },
@@ -28,17 +30,26 @@ const plugin = Plugin.define({
  */
 function reconcileServerOwnership(context: Context, dispose: () => void): () => void {
   let stopped = false
+  let handedOver = false
+  let stopNotices: (() => void) | undefined
+  const handOver = () => {
+    clearInterval(timer)
+    dispose()
+  }
   const stop = () => {
     if (stopped) return
     stopped = true
-    clearInterval(timer)
-    dispose()
+    if (handedOver) stopNotices?.()
+    else handOver()
   }
   const timer = setInterval(() => {
     if (stopped) return
     void serverOwnsV2Review(context)
       .then((owns) => {
-        if (owns) stop()
+        if (!owns || stopped || handedOver) return
+        handOver()
+        handedOver = true
+        stopNotices = installReviewNotices(fromContext(context))
       })
       .catch(() => undefined)
   }, 5_000)

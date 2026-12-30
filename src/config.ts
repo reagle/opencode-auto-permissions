@@ -16,6 +16,9 @@ export interface Config {
   sessionApprovals: boolean
   scriptInspection: boolean
   maxScriptChars: number
+  notifyApprovals: boolean
+  notifyThreshold: number
+  notifyDuration: number
   runtime: "auto" | "stable" | "v2"
   diagnosticsPath: string | undefined
 }
@@ -47,6 +50,9 @@ export function parseConfig(options: Readonly<Record<string, unknown>>): Config 
       100_000,
       "maxScriptChars",
     ),
+    notifyApprovals: options.notifyApprovals === true,
+    notifyThreshold: boundedInteger(options.notifyThreshold, 0, 0, 600, "notifyThreshold"),
+    notifyDuration: boundedInteger(options.notifyDuration, 4, 1, 60, "notifyDuration"),
     runtime: parseRuntime(options.runtime),
     diagnosticsPath: parseDiagnosticsPath(options.debug),
   }

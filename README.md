@@ -133,9 +133,12 @@ The plugin tuple accepts these options:
 | `userMessageCount` | `8` | Recent user messages included in review context, from 1 to 20. |
 | `scriptInspection` | `false` | Send the contents of local scripts a shell command would run to the reviewer. See [Script Inspection](#script-inspection). |
 | `maxScriptChars` | `16000` | Bytes read from each script, from 1,000 to 100,000. A longer script is not reviewed: the permission prompt is left for you to answer. |
+| `notifyApprovals` | `false` | Show a pop-up with the reason each time a request is approved for you. With server-side review this reads the diagnostics file, so it also needs `debug`. |
+| `notifyThreshold` | `0` | With `notifyApprovals`, only show the pop-up if the review took at least this many seconds, from 0 to 600. |
+| `notifyDuration` | `4` | Seconds the approval pop-up stays on screen, from 1 to 60. |
 | `shadow` | `false` | Evaluate and record decisions without replying to permission requests. |
 | `runtime` | `"auto"` | Diagnostics override: `"auto"`, `"stable"`, or `"v2"`. Leave this on `"auto"` in normal use. |
-| `debug` | `false` | Write the latest 100 privacy-minimized outcomes to a JSONL file. Use `true` for the default path or provide a file path. |
+| `debug` | `false` | Write the latest 100 privacy-minimized outcomes to a JSONL file. Use `true` for the default path or provide a file path. With server-side review, it also enables pop-ups for blocked requests and for a command that could not be inspected. |
 
 Start with `shadow: true` if you want to observe behavior before enabling automatic replies. Because options are an advanced manual configuration, edit both generated entries so the server and TUI receive identical settings.
 
@@ -185,6 +188,8 @@ A reviewer reads each script before it runs. Make that easy, or the user will be
 These are suggestions to the agent, not a safeguard; the rule above is what applies when they are ignored.
 
 Limits: imports and scripts called by scripts are not followed; `python -m`, `npm run`, and `make` targets are not resolved, nor are scripts found through `PATH`; a file can change between review and execution. This reduces accidents and is not a sandbox. Only `ask` requests are reviewed, so a saved or configured `allow` skips it.
+
+With server-side review, the pop-ups come from the TUI part, which reads its options from `~/.config/opencode/cli.json`. Put the same `plugins` entry and options there as in `opencode.json`, or no pop-ups appear.
 
 ## Compatibility
 

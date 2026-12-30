@@ -120,15 +120,18 @@ async function reviewAndReply(
   if (config.scriptInspection) {
     if (shell && input.request.toolInput === undefined) {
       // Without the command there is no telling which scripts it runs, so leave it to the user.
+      const message = 'The command was unavailable for script inspection. Please see the "Permission required" prompt.'
       writeDiagnostic(config.diagnosticsPath, {
         timestamp: new Date().toISOString(),
         requestID: request.id,
         sessionID: request.sessionID,
         event: "left_to_human",
+        // A server cannot show the pop-up below, so the TUI reads the reason from here.
+        reason: message,
       })
       context.showToast?.({
         title: "Auto Permissions: needs your answer",
-        message: 'The command was unavailable for script inspection. Please see the "Permission required" prompt.',
+        message,
         variant: "warning",
         duration: 8_000,
       })
@@ -213,6 +216,11 @@ async function reviewAndReply(
       result,
       reply === "always" ? "session" : "once",
     )
+    const slowEnough = performance.now() - startedAt >= config.notifyThreshold * 1_000
+    if (config.notifyApprovals && slowEnough && result === "replied") {
+      const duration = config.notifyDuration * 1_000
+      context.showToast?.({ title: "Auto Permissions: approved", message: decision.reason, variant: "info", duration })
+    }
     return
   }
 
@@ -223,7 +231,7 @@ async function reviewAndReply(
     message: `Auto Permissions blocked this action: ${decision.reason}`,
     protocol: request.protocol,
   })
-  context.showToast?.({ title: "Blocked", message: decision.reason, variant: "warning", duration: 4_000 })
+  context.showToast?.({ title: "Auto Permissions: blocked", message: decision.reason, variant: "warning", duration: 4_000 })
   writeDecision(config, request, startedAt, decision, decisionSource(policyDecision, cachedDecision), result)
   if (result === "replied") context.resumeAfterDenial?.(request.sessionID, decision.reason, "denied")
 }
@@ -252,7 +260,7 @@ async function rejectAfterFailure(
     message: `Auto Permissions blocked this action: ${reason}`,
     protocol: request.protocol,
   })
-  context.showToast?.({ title: "Blocked", message: reason, variant: "warning", duration: 4_000 })
+  context.showToast?.({ title: "Auto Permissions: blocked", message: reason, variant: "warning", duration: 4_000 })
   if (result === "replied") context.resumeAfterDenial?.(request.sessionID, reason, "review_failed")
 }
 
