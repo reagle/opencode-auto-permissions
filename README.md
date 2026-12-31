@@ -192,6 +192,14 @@ Limits: imports and scripts called by scripts are not followed; `python -m`, `np
 
 With server-side review, the pop-ups come from the TUI part, which reads its options from `~/.config/opencode/cli.json`. Put the same `plugins` entry and options there as in `opencode.json`, or no pop-ups appear.
 
+## Known Limitations
+
+This reduces accidents; it is not a sandbox. Besides the limits under [Script Inspection](#script-inspection):
+
+- **Some commands are allowed without any model review** ([upstream issue 18](https://github.com/hueyexe/opencode-auto-permissions/issues/18)): `git status`, `diff`, `log`, and `show`; `npm`, `pnpm`, `yarn`, and `bun` test, lint, build, and check scripts; `cargo test`, `check`, and `build`; `go test`; `pytest`, `ruff check`, and `tsc`. This applies to a single command without pipes, redirects, or other shell operators. Some can still write files or run code: `git diff --output=FILE` writes a file, and tests run whatever is in the project. An OpenCode `ask` rule does not stop this, because the plugin answers it; a `deny` rule does.
+- **The recursive-delete block is narrow** ([upstream issue 19](https://github.com/hueyexe/opencode-auto-permissions/issues/19)): `rm -rf /` and `rm -rf ~` are always denied, but other spellings, such as `rm -rf ~/` or `rm -r -f ~`, are left to the model. Keep your own `deny` rules for destructive commands.
+- **Scripts run by bare name are not read:** for `tool.py` found through `PATH`, the reviewer sees only the name. Run scripts by path to have them read.
+
 ## Compatibility
 
 The compatibility baseline was acceptance-tested in the real TUI with:
